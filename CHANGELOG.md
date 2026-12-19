@@ -2,6 +2,7 @@
 
 Newest on top. Each line: date/time | files | what | why.
 
+2026-12-19 | .github/workflows/ci.yml | add CI: backend job (install, manage.py test, ruff, black --check, mypy) + frontend job (npm ci, tsc --noEmit) on push/PR to main | repo had no CI; building from the committed tree only would have caught the gitignore swallow on the commit that caused it
 2026-12-19 | .gitignore, backend/routing/plan.py, frontend/src/components/PlanForm.tsx | anchor NOTES*/PLAN*/TODO* to repo root (/NOTES* etc) and force-add the two files they swallowed | unanchored PLAN* matched backend/routing/plan.py and PlanForm.tsx at depth on a case-insensitive FS, so both were never committed; a clean clone died with ImportError
 2026-12-19 | backend/routing/plan.py, frontend/src/App.tsx, frontend/src/components/RouteCards.tsx | plan-level truck_aware = all(per-route flags), not router default; per-route "Truck-aware"/"OSRM alt" chips; banner names which routes are truck-aware in the mixed case | plan reported truck_aware=True while OSRM fills were not weight-restricted
 2026-12-19 | backend/routing/providers.py, backend/routing/tests/test_composite.py | CompositeRouter adds via-point generation: when <3 distinct routes, route through waypoints offset 50-80km perpendicular to the corridor, both sides, prefer ORS then OSRM; per-route truck_aware from serving engine; +3 tests | long corridors genuinely returned 2 routes; brief requires 3 (a requirement gap, not a doc note)
