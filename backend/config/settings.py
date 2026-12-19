@@ -92,9 +92,10 @@ CACHES = {
 
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
-STATICFILES_DIRS = (
-    [FRONTEND_DIST / "assets"] if (FRONTEND_DIST / "assets").exists() else []
-)
+# Collect the whole Vite build so hashed assets keep their assets/ path and are
+# served at /static/assets/... matching the base="/static/" build. index.html is
+# served separately at the root by config.urls (not as a collected static file).
+STATICFILES_DIRS = [FRONTEND_DIST] if FRONTEND_DIST.exists() else []
 STORAGES = {
     "staticfiles": {"BACKEND": "whitenoise.storage.CompressedStaticFilesStorage"},
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
