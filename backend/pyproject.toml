@@ -1,3 +1,10 @@
+[tool.pytest.ini_options]
+# The suite is Django-style TestCase/APITestCase; pytest-django configures the
+# test DB and settings. `python manage.py test` remains the first-class runner.
+DJANGO_SETTINGS_MODULE = "config.settings"
+python_files = ["test_*.py"]
+testpaths = ["routing"]
+
 [tool.black]
 line-length = 88
 target-version = ["py311"]

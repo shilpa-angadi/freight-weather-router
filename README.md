@@ -102,13 +102,23 @@ The brief asks for truck-aware routing (`driving-hgv` with the load weight appli
 and for three route options. OpenRouteService's free tier only returns alternative
 routes for trips under 100 km, so on a real corridor it returns a single route.
 
-The app resolves this honestly: route 1 is the OpenRouteService `driving-hgv`
-route with the weight restriction applied (pounds converted to metric tonnes),
-and routes 2 and 3 come from OSRM to give the dispatcher a set to compare. Routes
-2 and 3 are flagged as not weight-restricted. This meets the requirement because
-the brief's load rules govern risk classification, which applies to every route
-regardless of its source, rather than governing the routing itself. When a trip is
-short enough, OpenRouteService returns all three as truck-aware.
+The composite router fills the three slots in order, stopping once it has three
+distinct corridors:
+
+1. The OpenRouteService `driving-hgv` route with the weight restriction applied
+   (pounds converted to metric tonnes). On short trips ORS returns all three here,
+   all truck-aware.
+2. Distinct OSRM alternatives, when ORS returned fewer than three.
+3. If still short (the usual case on a long corridor), routes forced through a
+   waypoint offset 50-80 km perpendicular to the direct line, tried on both sides.
+   These are served by whichever engine can route them and prefer ORS, so a long
+   corridor can still return three truck-aware routes.
+
+Each route reports its own `truck_aware` flag, and the plan-level flag is true
+only when every route is truck-aware. The UI labels each route and, in the mixed
+case, names which routes are weight-restricted. This satisfies the requirement:
+three genuinely different corridors to compare, with the brief's load rules
+governing risk classification on every route regardless of which engine served it.
 
 ## External providers
 
@@ -134,10 +144,17 @@ Keys live only in the Django environment; the frontend never calls these APIs.
 cd backend && . .venv/bin/activate && python manage.py test routing
 ```
 
+`pytest` works too, once the dev dependencies are installed:
+
+```
+cd backend && . .venv/bin/activate && pip install -r requirements-dev.txt && pytest
+```
+
 Covers the risk boundaries, the HOS insertion, the ranker's No-Travel precedence,
-the recommendation policy, the provider parsing and the plan edge cases (route
-shorter than the interval, departure outside the window, fewer than three
-alternatives, zero load, boundary values).
+the recommendation policy, the provider parsing, the composite router's via-point
+fill on long corridors, and the plan edge cases (route shorter than the interval,
+departure outside the window, fewer than three alternatives, zero load, boundary
+values).
 
 ## How this was built
 

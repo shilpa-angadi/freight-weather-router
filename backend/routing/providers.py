@@ -189,6 +189,26 @@ class ORSRoutingProvider:
         except ProviderError as exc:
             raise RoutingError("Routing provider (ORS) failed.") from exc
 
+    def route_via(
+        self, coords: list[tuple[float, float]], load_lb: float
+    ) -> RouteAlternative | None:
+        """One truck-aware route through the given waypoints, or None if it
+        cannot be routed (e.g. an offset waypoint lands off the network)."""
+        body = {
+            "coordinates": [[lon, lat] for lon, lat in coords],
+            "instructions": True,
+            "options": {
+                "vehicle_type": "hgv",
+                "profile_params": {"restrictions": {"weight": load_lb * LB_TO_TONNES}},
+            },
+        }
+        try:
+            data = self._post(body)
+        except RoutingError:
+            return None
+        features = data.get("features", [])
+        return self._to_route(features[0]) if features else None
+
     @staticmethod
     def _to_route(feature: dict) -> RouteAlternative:
         coords = [(c[0], c[1]) for c in feature["geometry"]["coordinates"]]
@@ -232,22 +252,46 @@ class OSRMRoutingProvider:
             raise RoutingError("Routing provider (OSRM) failed.") from exc
         if data.get("code") != "Ok" or not data.get("routes"):
             raise RoutingError("No route found between those points.")
-        routes: list[RouteAlternative] = []
-        for route in data["routes"]:
-            coords = [(c[0], c[1]) for c in route["geometry"]["coordinates"]]
-            durations: list[float] = []
-            for leg in route["legs"]:
-                durations.extend(leg["annotation"]["duration"])
-            routes.append(
-                RouteAlternative(
-                    coords=coords,
-                    segment_seconds=osrm_segment_seconds(durations),
-                    distance_m=route["distance"],
-                    duration_s=route["duration"],
-                    truck_aware=False,
-                )
+        return [self._to_route(r) for r in data["routes"]]
+
+    def route_via(
+        self, coords: list[tuple[float, float]], load_lb: float
+    ) -> RouteAlternative | None:
+        """One route through the given waypoints (not weight-restricted), or
+        None if it cannot be routed."""
+        path = ";".join(f"{lon},{lat}" for lon, lat in coords)
+        query = urllib.parse.urlencode(
+            {
+                "alternatives": "false",
+                "overview": "full",
+                "geometries": "geojson",
+                "annotations": "duration,distance",
+                "steps": "false",
+            }
+        )
+        try:
+            data = _get(
+                f"https://router.project-osrm.org/route/v1/driving/{path}?{query}"
             )
-        return routes
+        except ProviderError:
+            return None
+        if data.get("code") != "Ok" or not data.get("routes"):
+            return None
+        return self._to_route(data["routes"][0])
+
+    @staticmethod
+    def _to_route(route: dict) -> RouteAlternative:
+        coords = [(c[0], c[1]) for c in route["geometry"]["coordinates"]]
+        durations: list[float] = []
+        for leg in route["legs"]:
+            durations.extend(leg["annotation"]["duration"])
+        return RouteAlternative(
+            coords=coords,
+            segment_seconds=osrm_segment_seconds(durations),
+            distance_m=route["distance"],
+            duration_s=route["duration"],
+            truck_aware=False,
+        )
 
 
 def _haversine_km(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -273,20 +317,76 @@ def _distinct(a: RouteAlternative, b: RouteAlternative) -> bool:
     return bool(b.distance_m) and abs(a.distance_m - b.distance_m) / b.distance_m > 0.05
 
 
+def _bearing(a: tuple[float, float], b: tuple[float, float]) -> float:
+    lon1, lat1, lon2, lat2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    dlon = lon2 - lon1
+    y = math.sin(dlon) * math.cos(lat2)
+    x = math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(
+        dlon
+    )
+    return math.atan2(y, x)
+
+
+def _offset(
+    point: tuple[float, float], bearing: float, dist_km: float
+) -> tuple[float, float]:
+    r = 6371.0
+    lon1, lat1 = math.radians(point[0]), math.radians(point[1])
+    dr = dist_km / r
+    lat2 = math.asin(
+        math.sin(lat1) * math.cos(dr)
+        + math.cos(lat1) * math.sin(dr) * math.cos(bearing)
+    )
+    lon2 = lon1 + math.atan2(
+        math.sin(bearing) * math.sin(dr) * math.cos(lat1),
+        math.cos(dr) - math.sin(lat1) * math.sin(lat2),
+    )
+    return (math.degrees(lon2), math.degrees(lat2))
+
+
+def _via_waypoints(
+    origin: tuple[float, float], dest: tuple[float, float]
+) -> list[tuple[float, float]]:
+    """Waypoints offset perpendicular to the origin->dest bearing, both sides,
+    to coax a routing engine into genuinely different corridors."""
+    mid = ((origin[0] + dest[0]) / 2, (origin[1] + dest[1]) / 2)
+    brg = _bearing(origin, dest)
+    points = []
+    for dist_km in (50.0, 80.0):
+        for side in (1, -1):
+            points.append(_offset(mid, brg + side * math.pi / 2, dist_km))
+    return points
+
+
+class WaypointRouter(Protocol):
+    """A routing provider that can also route through explicit waypoints."""
+
+    truck_aware: bool
+
+    def alternatives(
+        self, origin: GeocodeResult, dest: GeocodeResult, load_lb: float
+    ) -> list[RouteAlternative]: ...
+
+    def route_via(
+        self, coords: list[tuple[float, float]], load_lb: float
+    ) -> RouteAlternative | None: ...
+
+
 class CompositeRouter:
     """ORS truck route first, topped up with distinct OSRM alternatives.
 
     ORS returns alternative routes only for trips under 100 km, so on a long
-    corridor it yields a single truck-aware route. To still give the operator a
-    set to rank on weather, distinct OSRM routes fill the remaining slots; those
-    are not weight-restricted and are flagged ``truck_aware=False`` on each.
+    corridor it yields a single truck-aware route. Remaining slots are filled in
+    two stages: first with distinct OSRM alternatives, then, if still short, with
+    routes forced through perpendicular via-points off the direct corridor. Each
+    route carries its own ``truck_aware`` flag from whichever engine served it.
     """
 
     name = "OpenRouteService (driving-hgv) + OSRM alternatives"
     truck_aware = True
     TARGET = 3
 
-    def __init__(self, primary: RoutingProvider, filler: RoutingProvider) -> None:
+    def __init__(self, primary: WaypointRouter, filler: WaypointRouter) -> None:
         self._primary = primary
         self._filler = filler
 
@@ -294,17 +394,31 @@ class CompositeRouter:
         self, origin: GeocodeResult, dest: GeocodeResult, load_lb: float
     ) -> list[RouteAlternative]:
         routes = list(self._primary.alternatives(origin, dest, load_lb))
-        if len(routes) >= self.TARGET:
-            return routes
-        try:
-            extra = self._filler.alternatives(origin, dest, load_lb)
-        except RoutingError:
-            extra = []
-        for candidate in extra:
-            if len(routes) >= self.TARGET:
-                break
-            if all(_distinct(candidate, r) for r in routes):
-                routes.append(candidate)
+        # 1. Top up with distinct OSRM alternatives (free, no via-point cost).
+        if len(routes) < self.TARGET:
+            try:
+                extra = self._filler.alternatives(origin, dest, load_lb)
+            except RoutingError:
+                extra = []
+            for candidate in extra:
+                if len(routes) >= self.TARGET:
+                    break
+                if all(_distinct(candidate, r) for r in routes):
+                    routes.append(candidate)
+        # 2. Still short (typical on long corridors where neither engine offers
+        #    alternatives): force variety with perpendicular via-points. Prefer
+        #    the truck-aware engine; fall back to OSRM if a waypoint won't route.
+        if len(routes) < self.TARGET:
+            o = (origin.lon, origin.lat)
+            d = (dest.lon, dest.lat)
+            for via in _via_waypoints(o, d):
+                if len(routes) >= self.TARGET:
+                    break
+                detour = self._primary.route_via([o, via, d], load_lb)
+                if detour is None:
+                    detour = self._filler.route_via([o, via, d], load_lb)
+                if detour is not None and all(_distinct(detour, r) for r in routes):
+                    routes.append(detour)
         return routes
 
 
