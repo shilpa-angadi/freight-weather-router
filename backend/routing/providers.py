@@ -8,20 +8,25 @@ shaping is in ``parsing`` and stays pure. Errors are raised, never faked.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Protocol
 
 from django.conf import settings
 from django.core.cache import cache
 
-from .parsing import ors_segment_seconds, osrm_segment_seconds
+from .parsing import (
+    distance_proportional_seconds,
+    ors_segment_seconds,
+    osrm_segment_seconds,
+)
 
 USER_AGENT = "weather-aware-truck-routing/1.0"
 LB_TO_TONNES = 0.000453592
@@ -57,6 +62,9 @@ class RouteAlternative:
     segment_seconds: list[float]
     distance_m: float
     duration_s: float
+    # Whether this route respected the truck profile and weight restriction.
+    # ORS routes are truck-aware; OSRM fallback alternatives are not.
+    truck_aware: bool = True
 
 
 @dataclass(frozen=True)
@@ -113,26 +121,6 @@ def _post_json(url: str, body: dict, headers: dict[str, str] | None = None) -> d
 
 
 # --- Geocoders -----------------------------------------------------------
-class ORSGeocoder:
-    def __init__(self, api_key: str) -> None:
-        self._key = api_key
-
-    def geocode(self, address: str) -> GeocodeResult:
-        params = urllib.parse.urlencode(
-            {"api_key": self._key, "text": address, "boundary.country": "US", "size": 1}
-        )
-        try:
-            data = _get(f"https://api.openrouteservice.org/geocode/search?{params}")
-        except ProviderError as exc:
-            raise GeocodingError(f"Could not look up '{address}'.") from exc
-        features = data.get("features") or []
-        if not features:
-            raise GeocodingError(f"Address not found: '{address}'.")
-        lon, lat = features[0]["geometry"]["coordinates"]
-        label = features[0].get("properties", {}).get("label", address)
-        return GeocodeResult(lon=lon, lat=lat, label=label)
-
-
 class NominatimGeocoder:
     def geocode(self, address: str) -> GeocodeResult:
         params = urllib.parse.urlencode(
@@ -157,6 +145,8 @@ class NominatimGeocoder:
 class ORSRoutingProvider:
     name = "OpenRouteService (driving-hgv)"
     truck_aware = True
+    # ORS migrated off api.openrouteservice.org (now HTTP 410) to HeiGIT.
+    URL = "https://api.heigit.org/openrouteservice/v2/directions/driving-hgv/geojson"
 
     def __init__(self, api_key: str) -> None:
         self._key = api_key
@@ -164,44 +154,57 @@ class ORSRoutingProvider:
     def alternatives(
         self, origin: GeocodeResult, dest: GeocodeResult, load_lb: float
     ) -> list[RouteAlternative]:
-        body = {
+        base = {
             "coordinates": [[origin.lon, origin.lat], [dest.lon, dest.lat]],
-            "alternative_routes": {
-                "target_count": 3,
-                "share_factor": 0.6,
-                "weight_factor": 1.6,
-            },
             "instructions": True,  # needed for per-step durations (see parsing)
             "options": {
-                "profile_params": {"restrictions": {"weight": load_lb * LB_TO_TONNES}}
+                # vehicle_type must be set for the weight restriction to apply
+                "vehicle_type": "hgv",
+                "profile_params": {"restrictions": {"weight": load_lb * LB_TO_TONNES}},
             },
         }
+        with_alts = {
+            **base,
+            "alternative_routes": {
+                "target_count": 3,
+                "share_factor": 0.4,
+                "weight_factor": 1.6,
+            },
+        }
+        # ORS only returns alternative routes for trips under 100 km (error 2004
+        # otherwise). Ask for alternatives first; on any failure fall back to the
+        # single truck-aware route, which has no distance cap.
         try:
-            data = _post_json(
-                "https://api.openrouteservice.org/v2/directions/driving-hgv/geojson",
-                body,
-                headers={"Authorization": self._key},
-            )
-        except ProviderError as exc:
-            raise RoutingError("Routing provider (ORS) failed.") from exc
-        routes: list[RouteAlternative] = []
-        for feature in data.get("features", []):
-            coords = [(c[0], c[1]) for c in feature["geometry"]["coordinates"]]
-            steps: list[dict] = []
-            for seg in feature["properties"]["segments"]:
-                steps.extend(seg.get("steps", []))
-            summary = feature["properties"]["summary"]
-            routes.append(
-                RouteAlternative(
-                    coords=coords,
-                    segment_seconds=ors_segment_seconds(coords, steps),
-                    distance_m=summary["distance"],
-                    duration_s=summary["duration"],
-                )
-            )
+            data = self._post(with_alts)
+        except RoutingError:
+            data = self._post(base)
+        routes = [self._to_route(f) for f in data.get("features", [])]
         if not routes:
             raise RoutingError("No route found between those points.")
         return routes
+
+    def _post(self, body: dict) -> dict:
+        try:
+            return _post_json(self.URL, body, headers={"Authorization": self._key})
+        except ProviderError as exc:
+            raise RoutingError("Routing provider (ORS) failed.") from exc
+
+    @staticmethod
+    def _to_route(feature: dict) -> RouteAlternative:
+        coords = [(c[0], c[1]) for c in feature["geometry"]["coordinates"]]
+        steps: list[dict] = []
+        for seg in feature["properties"]["segments"]:
+            steps.extend(seg.get("steps", []))
+        summary = feature["properties"]["summary"]
+        seg_seconds = ors_segment_seconds(coords, steps)
+        if sum(seg_seconds) <= 0:  # no usable step timing: fall back to distance
+            seg_seconds = distance_proportional_seconds(coords, summary["duration"])
+        return RouteAlternative(
+            coords=coords,
+            segment_seconds=seg_seconds,
+            distance_m=summary["distance"],
+            duration_s=summary["duration"],
+        )
 
 
 class OSRMRoutingProvider:
@@ -241,16 +244,78 @@ class OSRMRoutingProvider:
                     segment_seconds=osrm_segment_seconds(durations),
                     distance_m=route["distance"],
                     duration_s=route["duration"],
+                    truck_aware=False,
                 )
             )
+        return routes
+
+
+def _haversine_km(a: tuple[float, float], b: tuple[float, float]) -> float:
+    r = 6371.0
+    dlat = math.radians(b[1] - a[1])
+    dlon = math.radians(b[0] - a[0])
+    h = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(a[1]))
+        * math.cos(math.radians(b[1]))
+        * math.sin(dlon / 2) ** 2
+    )
+    return 2 * r * math.asin(math.sqrt(h))
+
+
+def _distinct(a: RouteAlternative, b: RouteAlternative) -> bool:
+    """Two routes count as different corridors if their midpoints are well
+    apart, or their lengths differ by more than 5%."""
+    mid_a = a.coords[len(a.coords) // 2]
+    mid_b = b.coords[len(b.coords) // 2]
+    if _haversine_km(mid_a, mid_b) >= 8.0:
+        return True
+    return bool(b.distance_m) and abs(a.distance_m - b.distance_m) / b.distance_m > 0.05
+
+
+class CompositeRouter:
+    """ORS truck route first, topped up with distinct OSRM alternatives.
+
+    ORS returns alternative routes only for trips under 100 km, so on a long
+    corridor it yields a single truck-aware route. To still give the operator a
+    set to rank on weather, distinct OSRM routes fill the remaining slots; those
+    are not weight-restricted and are flagged ``truck_aware=False`` on each.
+    """
+
+    name = "OpenRouteService (driving-hgv) + OSRM alternatives"
+    truck_aware = True
+    TARGET = 3
+
+    def __init__(self, primary: RoutingProvider, filler: RoutingProvider) -> None:
+        self._primary = primary
+        self._filler = filler
+
+    def alternatives(
+        self, origin: GeocodeResult, dest: GeocodeResult, load_lb: float
+    ) -> list[RouteAlternative]:
+        routes = list(self._primary.alternatives(origin, dest, load_lb))
+        if len(routes) >= self.TARGET:
+            return routes
+        try:
+            extra = self._filler.alternatives(origin, dest, load_lb)
+        except RoutingError:
+            extra = []
+        for candidate in extra:
+            if len(routes) >= self.TARGET:
+                break
+            if all(_distinct(candidate, r) for r in routes):
+                routes.append(candidate)
         return routes
 
 
 # --- Weather provider ----------------------------------------------------
 class OpenMeteoWeatherProvider:
     BASE = "https://api.open-meteo.com/v1/forecast"
-    BATCH = 100
-    MAX_WORKERS = 4
+    # One request carries many coordinates; a 200-point request is ~4 KB of URL,
+    # well inside limits, and returns in ~2 s. Batches are issued sequentially:
+    # Open-Meteo's free tier accepts a large single request but throttles a burst
+    # of concurrent ones, so firing them in parallel fails the whole corridor.
+    BATCH = 200
 
     @staticmethod
     def _key(point: tuple[float, float]) -> str:
@@ -260,15 +325,13 @@ class OpenMeteoWeatherProvider:
         rounded = [(round(lon, 2), round(lat, 2)) for lon, lat in coords]
         unique = list(dict.fromkeys(rounded))
         missing = [pt for pt in unique if cache.get(self._key(pt)) is None]
-        batches = [
-            missing[i : i + self.BATCH] for i in range(0, len(missing), self.BATCH)
-        ]
-        if batches:
-            with ThreadPoolExecutor(max_workers=self.MAX_WORKERS) as pool:
-                fetched = pool.map(self._fetch_batch, batches)
-                for batch, series in zip(batches, fetched, strict=False):
-                    for point, one in zip(batch, series, strict=False):
-                        cache.set(self._key(point), one, settings.WEATHER_CACHE_TTL)
+        for start in range(0, len(missing), self.BATCH):
+            batch = missing[start : start + self.BATCH]
+            series = self._fetch_batch(batch)
+            if len(series) != len(batch):
+                raise WeatherError("Weather provider returned an unexpected shape.")
+            for point, one in zip(batch, series, strict=True):
+                cache.set(self._key(point), one, settings.WEATHER_CACHE_TTL)
         out: list[HourlySeries] = []
         for point in rounded:
             series = cache.get(self._key(point))
@@ -311,9 +374,59 @@ class OpenMeteoWeatherProvider:
         return series
 
 
+class CachingGeocoder:
+    """Memoise geocode results; addresses repeat across plan and corridor calls."""
+
+    def __init__(self, inner: Geocoder) -> None:
+        self._inner = inner
+
+    def geocode(self, address: str) -> GeocodeResult:
+        digest = hashlib.md5(address.strip().lower().encode()).hexdigest()
+        key = f"geo:{digest}"
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        result = self._inner.geocode(address)
+        cache.set(key, result, settings.ROUTING_CACHE_TTL)
+        return result
+
+
+class CachingRouter:
+    """Cache alternatives per rounded endpoints and load bucket (brief section 7)."""
+
+    def __init__(self, inner: RoutingProvider) -> None:
+        self._inner = inner
+        self.name = inner.name
+        self.truck_aware = inner.truck_aware
+
+    def alternatives(
+        self, origin: GeocodeResult, dest: GeocodeResult, load_lb: float
+    ) -> list[RouteAlternative]:
+        raw = (
+            f"{self.name}:{origin.lon:.3f},{origin.lat:.3f}:"
+            f"{dest.lon:.3f},{dest.lat:.3f}:{int(load_lb // 1000)}"
+        )
+        key = f"route:{hashlib.md5(raw.encode()).hexdigest()}"
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        result = self._inner.alternatives(origin, dest, load_lb)
+        cache.set(key, result, settings.ROUTING_CACHE_TTL)
+        return result
+
+
 def build_geocoder_and_router() -> tuple[Geocoder, RoutingProvider]:
-    """ORS when a key is configured, else the keyless OSRM + Nominatim pair."""
+    """ORS directions when a key is configured, else keyless OSRM.
+
+    Geocoding is always Nominatim: OpenRouteService discontinued its geocoding
+    endpoint (``/geocode/search`` now returns HTTP 410 Gone), so an ORS key buys
+    truck-aware routing only, not place lookups.
+    """
     key = settings.ORS_API_KEY
+    geocoder: Geocoder = NominatimGeocoder()
+    router: RoutingProvider
     if key:
-        return ORSGeocoder(key), ORSRoutingProvider(key)
-    return NominatimGeocoder(), OSRMRoutingProvider()
+        router = CompositeRouter(ORSRoutingProvider(key), OSRMRoutingProvider())
+    else:
+        router = OSRMRoutingProvider()
+    return CachingGeocoder(geocoder), CachingRouter(router)

@@ -19,6 +19,24 @@ def osrm_segment_seconds(annotation_durations: Sequence[float]) -> list[float]:
     return [float(d) for d in annotation_durations]
 
 
+def distance_proportional_seconds(
+    coords: Sequence[tuple[float, float]], total_seconds: float
+) -> list[float]:
+    """Spread one route-level duration across the gaps by great-circle length.
+
+    A safety net for when a provider gives no usable per-step timing: ETA then
+    still reflects where the distance is, though not road-class speed changes.
+    """
+    lengths = [
+        haversine_miles(coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1])
+        for i in range(len(coords) - 1)
+    ]
+    total = sum(lengths)
+    if total <= 0:
+        return [0.0] * len(lengths)
+    return [total_seconds * length / total for length in lengths]
+
+
 def ors_segment_seconds(
     coords: Sequence[tuple[float, float]], steps: Sequence[dict]
 ) -> list[float]:

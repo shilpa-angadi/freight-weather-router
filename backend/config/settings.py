@@ -84,6 +84,9 @@ CACHES = {
     "default": {
         "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
         "LOCATION": "routing-cache",
+        # One corridor alone is a few hundred points; the locmem default of 300
+        # would evict a request's own earlier entries before it reads them back.
+        "OPTIONS": {"MAX_ENTRIES": 50000},
     }
 }
 
