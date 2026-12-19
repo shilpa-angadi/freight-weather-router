@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import unittest
 
-from routing.parsing import ors_segment_seconds, osrm_segment_seconds
+from routing.parsing import (
+    distance_proportional_seconds,
+    ors_segment_seconds,
+    osrm_segment_seconds,
+)
 
 
 class Osrm(unittest.TestCase):
@@ -37,6 +41,20 @@ class Ors(unittest.TestCase):
     def test_zero_length_step_is_ignored(self) -> None:
         steps = [{"way_points": [1, 1], "duration": 10.0}]
         self.assertEqual(ors_segment_seconds(self.COORDS, steps), [0.0, 0.0, 0.0])
+
+
+class DistanceProportional(unittest.TestCase):
+    COORDS = [(0.0, 0.0), (0.0, 0.5), (0.0, 1.5)]  # gaps 1:2 by length
+
+    def test_splits_total_by_length(self) -> None:
+        seg = distance_proportional_seconds(self.COORDS, 300.0)
+        self.assertAlmostEqual(sum(seg), 300.0, places=6)
+        self.assertAlmostEqual(seg[1] / seg[0], 2.0, places=3)
+
+    def test_degenerate_route_is_zero(self) -> None:
+        self.assertEqual(
+            distance_proportional_seconds([(0.0, 0.0), (0.0, 0.0)], 300.0), [0.0]
+        )
 
 
 if __name__ == "__main__":
