@@ -25,13 +25,15 @@ frontend/dist/
 # OS / editor
 .DS_Store
 
-# Private notes and the assessment brief (never commit: client-facing repo)
+# Private notes and the assessment brief (never commit: client-facing repo).
+# Anchored to the repo root with a leading slash: unanchored patterns match at
+# every depth and silently swallowed backend/routing/plan.py and PlanForm.tsx.
 local/
 private/
 scratch/
-NOTES*
-PLAN*
-TODO*
+/NOTES*
+/PLAN*
+/TODO*
 BRIEF.md
 fs-assessment-spotter.pdf
 *.loom
