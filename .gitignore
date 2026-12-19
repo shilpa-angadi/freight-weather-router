@@ -25,10 +25,13 @@ frontend/dist/
 # OS / editor
 .DS_Store
 
-# Private notes (never commit)
+# Private notes and the assessment brief (never commit: client-facing repo)
 local/
 private/
 scratch/
 NOTES*
 PLAN*
 TODO*
+BRIEF.md
+fs-assessment-spotter.pdf
+*.loom
