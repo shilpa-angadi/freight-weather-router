@@ -280,7 +280,10 @@ def plan(
         departure_line=dep_line,
         no_travel_headline=headline,
         departure=departure,
-        truck_aware=router.truck_aware,
+        # True only when every route respected the truck profile. The hybrid
+        # router fills long corridors with OSRM routes, so this is False unless
+        # all routes are weight-restricted; per-route flags carry the detail.
+        truck_aware=all(alt.truck_aware for alt in alternatives),
     )
 
 

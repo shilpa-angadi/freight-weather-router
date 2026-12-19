@@ -62,6 +62,12 @@ export default function RouteCards({ routes, selectedIndex, recommendedIndex, on
                   {!route.summary.drivable && (
                     <Chip size="small" color="error" label="Not drivable" />
                   )}
+                  <Chip
+                    size="small"
+                    variant="outlined"
+                    color={route.truck_aware ? "success" : "default"}
+                    label={route.truck_aware ? "Truck-aware" : "OSRM alt"}
+                  />
                 </Stack>
                 <Typography variant="caption" color="text.secondary" className="tnum">
                   {miles(route.summary.distance_miles)} · {hoursMinutes(route.summary.duration_s)}

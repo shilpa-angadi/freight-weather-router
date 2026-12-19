@@ -145,12 +145,28 @@ export default function App() {
                   recommendedIndex={plan.recommended_index}
                   onSelect={setSelectedRoute}
                 />
-                {!plan.truck_aware && (
-                  <Alert severity="info" sx={{ py: 0 }}>
-                    Routing via the keyless fallback (OSRM); not weight-aware. Add an ORS key for
-                    truck routing.
-                  </Alert>
-                )}
+                {(() => {
+                  const truck = plan.routes.filter((r) => r.truck_aware);
+                  if (truck.length === 0) {
+                    return (
+                      <Alert severity="info" sx={{ py: 0 }}>
+                        Routing via the keyless fallback (OSRM); not weight-aware. Add an ORS key
+                        for truck routing.
+                      </Alert>
+                    );
+                  }
+                  if (truck.length < plan.routes.length) {
+                    const nums = truck.map((r) => `Route ${r.index + 1}`).join(", ");
+                    return (
+                      <Alert severity="info" sx={{ py: 0 }}>
+                        {nums} {truck.length === 1 ? "is" : "are"} truck-aware (OpenRouteService
+                        driving-hgv with the load weight applied). The other routes are OSRM
+                        alternatives for comparison and are not weight-restricted.
+                      </Alert>
+                    );
+                  }
+                  return null;
+                })()}
                 {plan.route_count < 3 && (
                   <Typography variant="caption" color="text.secondary">
                     The routing provider returned {plan.route_count} alternative
