@@ -4,7 +4,11 @@ Plan a loaded truck trip, score the weather risk at every checkpoint along each
 route, respect Hours-of-Service rest rules in the ETA, and rank the options so a
 dispatcher can see which route is safest and when it is safe to leave.
 
-Live demo: to be added after deploy.
+Live demo: https://freight-weather-router-uhq5.onrender.com (free instance; the
+first request after it has been idle can take up to a minute to wake).
+
+![Planning a Denver to Chicago run: three route options, weather risk at each
+checkpoint, a corridor heatmap, and a forecast time slider](docs/demo.gif)
 
 ## What it does
 
