@@ -20,6 +20,9 @@ def spa_index(request: HttpRequest, *args: object, **kwargs: object) -> HttpResp
 
 urlpatterns = [
     path("api/", include("routing.urls")),
-    # Everything else (except /static/, handled by WhiteNoise) returns the SPA.
-    re_path(r"^(?!static/).*$", spa_index),
+    # Everything else returns the SPA, except /static/ (WhiteNoise) and /api/.
+    # /api/ must be excluded: when the api/ include matches the prefix but no
+    # inner route resolves, Django falls through to this pattern, so an unknown
+    # API path would wrongly return the SPA (200 HTML) instead of a 404.
+    re_path(r"^(?!static/|api/).*$", spa_index),
 ]

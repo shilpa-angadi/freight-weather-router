@@ -2,6 +2,7 @@
 
 Newest on top. Each line: date/time | files | what | why.
 
+2026-12-20 | backend/config/urls.py, backend/routing/tests/test_api.py | exclude /api/ from the SPA catch-all regex (^(?!static/|api/).*$); +2 tests | unknown /api/ paths returned 200 HTML (the SPA) instead of 404: the api/ include matched the prefix, failed to resolve, and Django fell through to the catch-all
 2026-12-19 | backend/config/urls.py, backend/config/settings.py, frontend/vite.config.ts | serve the SPA from Django: index.html at the root (served as bytes, not templated) + non-API catch-all; Vite build base="/static/"; collect the whole dist so /static/assets/* match | urls.py had only api/ so the root 404'd, and Vite's default /assets/ URLs did not match where WhiteNoise serves them; verified under gunicorn DEBUG=False (GET / 200, asset 200, /api/health/ 200)
 2026-12-19 | .github/workflows/ci.yml | add CI: backend job (install, manage.py test, ruff, black --check, mypy) + frontend job (npm ci, tsc --noEmit) on push/PR to main | repo had no CI; building from the committed tree only would have caught the gitignore swallow on the commit that caused it
 2026-12-19 | .gitignore, backend/routing/plan.py, frontend/src/components/PlanForm.tsx | anchor NOTES*/PLAN*/TODO* to repo root (/NOTES* etc) and force-add the two files they swallowed | unanchored PLAN* matched backend/routing/plan.py and PlanForm.tsx at depth on a case-insensitive FS, so both were never committed; a clean clone died with ImportError
