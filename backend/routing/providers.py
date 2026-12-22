@@ -202,7 +202,11 @@ class ORSRoutingProvider:
         self._key = api_key
 
     def alternatives(
-        self, origin: GeocodeResult, dest: GeocodeResult, load_lb: float
+        self,
+        origin: GeocodeResult,
+        dest: GeocodeResult,
+        load_lb: float,
+        allow_alternatives: bool = True,
     ) -> list[RouteAlternative]:
         base = {
             "coordinates": [[origin.lon, origin.lat], [dest.lon, dest.lat]],
@@ -222,12 +226,17 @@ class ORSRoutingProvider:
             },
         }
         # ORS only returns alternative routes for trips under 100 km (error 2004
-        # otherwise). Ask for alternatives first; on any failure fall back to the
-        # single truck-aware route, which has no distance cap.
-        try:
-            data = self._post(with_alts)
-        except RoutingError:
+        # otherwise). On a lane the caller already knows is longer, skip the
+        # alternatives request entirely: it is a guaranteed failure and a wasted
+        # round-trip. Otherwise ask for alternatives first, falling back to the
+        # single truck-aware route (which has no distance cap) on any failure.
+        if not allow_alternatives:
             data = self._post(base)
+        else:
+            try:
+                data = self._post(with_alts)
+            except RoutingError:
+                data = self._post(base)
         routes = [self._to_route(f) for f in data.get("features", [])]
         if not routes:
             raise RoutingError("No route found between those points.")
@@ -282,8 +291,14 @@ class OSRMRoutingProvider:
     truck_aware = False
 
     def alternatives(
-        self, origin: GeocodeResult, dest: GeocodeResult, load_lb: float
+        self,
+        origin: GeocodeResult,
+        dest: GeocodeResult,
+        load_lb: float,
+        allow_alternatives: bool = True,
     ) -> list[RouteAlternative]:
+        # allow_alternatives is accepted for interface parity with ORS; OSRM has
+        # no distance cap on its alternatives request, so the flag is a no-op here.
         path = f"{origin.lon},{origin.lat};{dest.lon},{dest.lat}"
         query = urllib.parse.urlencode(
             {
@@ -414,7 +429,11 @@ class WaypointRouter(Protocol):
     truck_aware: bool
 
     def alternatives(
-        self, origin: GeocodeResult, dest: GeocodeResult, load_lb: float
+        self,
+        origin: GeocodeResult,
+        dest: GeocodeResult,
+        load_lb: float,
+        allow_alternatives: bool = True,
     ) -> list[RouteAlternative]: ...
 
     def route_via(
@@ -435,9 +454,14 @@ class CompositeRouter:
     name = "OpenRouteService (driving-hgv) + OSRM alternatives"
     truck_aware = True
     TARGET = 3
-    # Cap on simultaneous via-point detour calls, so a plan never fans out more
-    # than a handful of concurrent requests at a public routing endpoint.
-    VIA_WORKERS = 4
+    # Cap on simultaneous via-point detour calls. Kept deliberately low so a
+    # single plan never bursts more than two requests at the public ORS endpoint
+    # at once, which is what tripped its rate limit (a 502) under load.
+    VIA_WORKERS = 2
+    # Straight-line km above which ORS cannot return alternatives (its cap is
+    # ~100 km of road, always >= the straight-line distance), so asking for them
+    # is a guaranteed-failing round-trip we skip.
+    ORS_ALT_MAX_KM = 100.0
 
     def __init__(self, primary: WaypointRouter, filler: WaypointRouter) -> None:
         self._primary = primary
@@ -446,7 +470,13 @@ class CompositeRouter:
     def alternatives(
         self, origin: GeocodeResult, dest: GeocodeResult, load_lb: float
     ) -> list[RouteAlternative]:
-        routes = list(self._primary.alternatives(origin, dest, load_lb))
+        straight_km = _haversine_km((origin.lon, origin.lat), (dest.lon, dest.lat))
+        allow_alts = straight_km <= self.ORS_ALT_MAX_KM
+        routes = list(
+            self._primary.alternatives(
+                origin, dest, load_lb, allow_alternatives=allow_alts
+            )
+        )
         # 1. Top up with distinct OSRM alternatives (free, no via-point cost).
         if len(routes) < self.TARGET:
             try:

@@ -52,7 +52,8 @@ class FakeProvider:
         self._via_routes = via_routes
         self.via_calls: list[tuple[float, float]] = []
 
-    def alternatives(self, origin, dest, load_lb):  # type: ignore[no-untyped-def]
+    def alternatives(self, origin, dest, load_lb, allow_alternatives=True):  # type: ignore[no-untyped-def]
+        self.allow_alternatives_seen = allow_alternatives
         return list(self._base)
 
     def route_via(self, coords, load_lb):  # type: ignore[no-untyped-def]
@@ -106,6 +107,19 @@ class CompositeRouterTests(unittest.TestCase):
         self.assertEqual(len(first), 3)
         for _ in range(5):
             self.assertEqual(run(), first)  # stable across repeated concurrent runs
+
+    def test_long_lane_skips_the_guaranteed_fail_ors_alternatives(self) -> None:
+        # ORIGIN->DEST is ~1500 km: ORS cannot return alternatives, so the
+        # composite must not even ask for them (saves a wasted ORS round-trip).
+        primary = FakeProvider([_route((-96.0, 40.8), truck=True, dist=1_600_000)])
+        CompositeRouter(primary, FakeProvider([])).alternatives(ORIGIN, DEST, 42000.0)
+        self.assertFalse(primary.allow_alternatives_seen)
+
+    def test_short_lane_still_requests_ors_alternatives(self) -> None:
+        near = GeocodeResult(lon=-104.95, lat=39.70, label="near")  # ~5 km away
+        primary = FakeProvider([_route((-104.97, 39.72), truck=True, dist=8000)])
+        CompositeRouter(primary, FakeProvider([])).alternatives(ORIGIN, near, 42000.0)
+        self.assertTrue(primary.allow_alternatives_seen)
 
     def test_unroutable_waypoints_are_skipped_not_fatal(self) -> None:
         # No engine can route any via-point: return what we have, no exception.
