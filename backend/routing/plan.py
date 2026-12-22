@@ -9,6 +9,9 @@ business rules are strict about (section 10 of the brief).
 from __future__ import annotations
 
 import math
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -26,6 +29,24 @@ from .sampler import SampledRoute, haversine_miles, meters_to_miles, sample_rout
 from .schema import RestStopOut, ScoredPoint, ScoredRoute
 
 INTERVAL_CHOICES = (10, 25, 50)
+
+
+@contextmanager
+def _stage(debug: dict | None, name: str) -> Iterator[None]:
+    """Record wall-clock seconds for a stage into debug['timings'][name].
+
+    A no-op unless a debug dict is passed (the ?debug=timing path only), so it
+    adds nothing to the normal request. Diagnostics only; off by default.
+    """
+    if debug is None:
+        yield
+        return
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        timings = debug.setdefault("timings", {})
+        timings[name] = timings.get(name, 0.0) + (time.perf_counter() - t0)
 
 
 class ForecastWindowError(ValueError):
@@ -201,18 +222,28 @@ def plan(
     geocoder: Geocoder,
     router: RoutingProvider,
     weather: WeatherProvider,
+    debug: dict | None = None,
 ) -> PlanResult:
-    start = geocoder.geocode(origin)
-    end = geocoder.geocode(destination)
-    alternatives = router.alternatives(start, end, load_lb)
+    with _stage(debug, "geocode"):
+        start = geocoder.geocode(origin)
+        end = geocoder.geocode(destination)
+    with _stage(debug, "routing"):
+        alternatives = router.alternatives(start, end, load_lb)
 
     # One batched, cached weather call for every checkpoint on every route.
-    sampled_per_route = [
-        sample_route(a.coords, a.segment_seconds, interval_miles, departure, apply_hos)
-        for a in alternatives
-    ]
-    all_coords = [(cp.lon, cp.lat) for s in sampled_per_route for cp in s.checkpoints]
-    all_series = weather.hourly(all_coords)
+    with _stage(debug, "weather"):
+        sampled_per_route = [
+            sample_route(
+                a.coords, a.segment_seconds, interval_miles, departure, apply_hos
+            )
+            for a in alternatives
+        ]
+        all_coords = [
+            (cp.lon, cp.lat) for s in sampled_per_route for cp in s.checkpoints
+        ]
+        all_series = weather.hourly(all_coords)
+    if debug is not None:
+        debug["checkpoints"] = len(all_coords)
 
     base = _forecast_base(all_series[0])
     horizon = len(all_series[0].time)
@@ -223,6 +254,7 @@ def plan(
             "the forecast only runs three days out."
         )
 
+    _risk_t0 = time.perf_counter()
     now = datetime.utcnow()
     routes: list[ScoredRoute] = []
     contexts: list[list[_PointContext]] = []
@@ -273,7 +305,7 @@ def plan(
             departure, lambda off: _rescore_drivable(rec_ctx, load_lb, horizon, off)
         )
 
-    return PlanResult(
+    result = PlanResult(
         routes=routes,
         recommended_index=rec_idx,
         reason=reason,
@@ -285,6 +317,9 @@ def plan(
         # all routes are weight-restricted; per-route flags carry the detail.
         truck_aware=all(alt.truck_aware for alt in alternatives),
     )
+    if debug is not None:
+        debug.setdefault("timings", {})["risk"] = time.perf_counter() - _risk_t0
+    return result
 
 
 # --- Corridor for the heatmap (section 8) --------------------------------

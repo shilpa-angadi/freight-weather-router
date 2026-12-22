@@ -99,8 +99,14 @@ class PlanView(APIView):
         except (ValueError, ForecastWindowError) as exc:
             return _error(exc, status.HTTP_400_BAD_REQUEST)
 
-        geocoder, router = build_geocoder_and_router()
-        weather = OpenMeteoWeatherProvider()
+        # Off-by-default diagnostics. ?debug=timing adds a per-stage breakdown to
+        # the response; &fresh=1 additionally bypasses the caches so the numbers
+        # reflect a cold start. Neither changes the normal response shape.
+        debug_on = request.query_params.get("debug") == "timing"
+        fresh = debug_on and request.query_params.get("fresh") == "1"
+        geocoder, router = build_geocoder_and_router(cached=not fresh)
+        weather = OpenMeteoWeatherProvider(use_cache=not fresh)
+        debug: dict | None = {} if debug_on else None
         try:
             result = planning.plan(
                 origin=req.origin,
@@ -113,12 +119,26 @@ class PlanView(APIView):
                 geocoder=geocoder,
                 router=router,
                 weather=weather,
+                debug=debug,
             )
         except ForecastWindowError as exc:
             return _error(exc, status.HTTP_400_BAD_REQUEST)
         except (GeocodingError, RoutingError, WeatherError) as exc:
             return _error(exc, _ERROR_STATUS[type(exc)])
-        return Response(serializers.serialize_plan(result))
+        payload = serializers.serialize_plan(result)
+        if debug is not None:
+            timings = debug.get("timings", {})
+            payload = {
+                **payload,
+                "debug": {
+                    "timings_s": {k: round(v, 3) for k, v in timings.items()},
+                    "total_s": round(sum(timings.values()), 3),
+                    "checkpoints": debug.get("checkpoints"),
+                    "weather_requests": weather.request_count,
+                    "cached": not fresh,
+                },
+            }
+        return Response(payload)
 
 
 class CorridorView(APIView):

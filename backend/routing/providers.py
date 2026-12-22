@@ -16,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -139,6 +140,55 @@ class NominatimGeocoder:
             lat=float(first["lat"]),
             label=first.get("display_name", address),
         )
+
+
+class OpenMeteoGeocoder:
+    """Primary geocoder: keyless and with no politeness delay (unlike Nominatim).
+
+    Name-based search on the Open-Meteo geocoding API, which the stack already
+    uses for weather. It resolves "City, ST" to the right state, and anything it
+    cannot find falls through to Nominatim (see FallbackGeocoder).
+    """
+
+    BASE = "https://geocoding-api.open-meteo.com/v1/search"
+
+    def geocode(self, address: str) -> GeocodeResult:
+        params = urllib.parse.urlencode({"name": address, "count": 1})
+        try:
+            data = _get(f"{self.BASE}?{params}")
+        except ProviderError as exc:
+            raise GeocodingError(f"Could not look up '{address}'.") from exc
+        results = data.get("results") or []
+        if not results:
+            raise GeocodingError(f"Address not found: '{address}'.")
+        first = results[0]
+        label = ", ".join(
+            str(first[k]) for k in ("name", "admin1", "country") if first.get(k)
+        )
+        return GeocodeResult(
+            lon=float(first["longitude"]),
+            lat=float(first["latitude"]),
+            label=label or address,
+        )
+
+
+class FallbackGeocoder:
+    """Try the primary geocoder; on any GeocodingError, try the fallback.
+
+    Open-Meteo's name search is fast but city-level; Nominatim handles the odd
+    full-address query Open-Meteo misses. The fallback keeps the 1 s politeness
+    sleep, but it is reached only when the primary comes up empty.
+    """
+
+    def __init__(self, primary: Geocoder, fallback: Geocoder) -> None:
+        self._primary = primary
+        self._fallback = fallback
+
+    def geocode(self, address: str) -> GeocodeResult:
+        try:
+            return self._primary.geocode(address)
+        except GeocodingError:
+            return self._fallback.geocode(address)
 
 
 # --- Routing providers ---------------------------------------------------
@@ -385,6 +435,9 @@ class CompositeRouter:
     name = "OpenRouteService (driving-hgv) + OSRM alternatives"
     truck_aware = True
     TARGET = 3
+    # Cap on simultaneous via-point detour calls, so a plan never fans out more
+    # than a handful of concurrent requests at a public routing endpoint.
+    VIA_WORKERS = 4
 
     def __init__(self, primary: WaypointRouter, filler: WaypointRouter) -> None:
         self._primary = primary
@@ -408,18 +461,39 @@ class CompositeRouter:
         # 2. Still short (typical on long corridors where neither engine offers
         #    alternatives): force variety with perpendicular via-points. Prefer
         #    the truck-aware engine; fall back to OSRM if a waypoint won't route.
+        #    The waypoints are independent, so fire them concurrently (capped) in
+        #    one round instead of a slow sequence of ORS calls; ThreadPoolExecutor
+        #    .map keeps results in waypoint order, so the pick below is deterministic.
         if len(routes) < self.TARGET:
             o = (origin.lon, origin.lat)
             d = (dest.lon, dest.lat)
-            for via in _via_waypoints(o, d):
+            vias = _via_waypoints(o, d)
+            workers = min(len(vias), self.VIA_WORKERS)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                detours = list(
+                    pool.map(
+                        lambda via: self._route_via_either(o, via, d, load_lb), vias
+                    )
+                )
+            for detour in detours:
                 if len(routes) >= self.TARGET:
                     break
-                detour = self._primary.route_via([o, via, d], load_lb)
-                if detour is None:
-                    detour = self._filler.route_via([o, via, d], load_lb)
                 if detour is not None and all(_distinct(detour, r) for r in routes):
                     routes.append(detour)
         return routes
+
+    def _route_via_either(
+        self,
+        origin: tuple[float, float],
+        via: tuple[float, float],
+        dest: tuple[float, float],
+        load_lb: float,
+    ) -> RouteAlternative | None:
+        """One detour through ``via``: truck-aware engine first, OSRM as fallback."""
+        detour = self._primary.route_via([origin, via, dest], load_lb)
+        if detour is None:
+            detour = self._filler.route_via([origin, via, dest], load_lb)
+        return detour
 
 
 # --- Weather provider ----------------------------------------------------
@@ -431,6 +505,12 @@ class OpenMeteoWeatherProvider:
     # of concurrent ones, so firing them in parallel fails the whole corridor.
     BATCH = 200
 
+    def __init__(self, use_cache: bool = True) -> None:
+        # use_cache=False is a diagnostics-only path for cold-start measurement;
+        # the default keeps the batched, cached behaviour unchanged.
+        self._use_cache = use_cache
+        self.request_count = 0  # HTTP calls made during the last hourly() call
+
     @staticmethod
     def _key(point: tuple[float, float]) -> str:
         return f"wx:{point[0]:.2f},{point[1]:.2f}"
@@ -438,20 +518,29 @@ class OpenMeteoWeatherProvider:
     def hourly(self, coords: Sequence[tuple[float, float]]) -> list[HourlySeries]:
         rounded = [(round(lon, 2), round(lat, 2)) for lon, lat in coords]
         unique = list(dict.fromkeys(rounded))
-        missing = [pt for pt in unique if cache.get(self._key(pt)) is None]
+        self.request_count = 0
+        resolved: dict[tuple[float, float], HourlySeries] = {}
+        if self._use_cache:
+            for pt in unique:
+                hit = cache.get(self._key(pt))
+                if hit is not None:
+                    resolved[pt] = hit
+        missing = [pt for pt in unique if pt not in resolved]
         for start in range(0, len(missing), self.BATCH):
             batch = missing[start : start + self.BATCH]
             series = self._fetch_batch(batch)
             if len(series) != len(batch):
                 raise WeatherError("Weather provider returned an unexpected shape.")
             for point, one in zip(batch, series, strict=True):
-                cache.set(self._key(point), one, settings.WEATHER_CACHE_TTL)
+                resolved[point] = one
+                if self._use_cache:
+                    cache.set(self._key(point), one, settings.WEATHER_CACHE_TTL)
         out: list[HourlySeries] = []
         for point in rounded:
-            series = cache.get(self._key(point))
-            if series is None:
+            found = resolved.get(point)
+            if found is None:
                 raise WeatherError("Weather is unavailable for part of the corridor.")
-            out.append(series)
+            out.append(found)
         return out
 
     def _fetch_batch(self, batch: list[tuple[float, float]]) -> list[HourlySeries]:
@@ -467,6 +556,7 @@ class OpenMeteoWeatherProvider:
                 "timezone": "UTC",
             }
         )
+        self.request_count += 1
         try:
             data = _get(f"{self.BASE}?{params}")
         except ProviderError as exc:
@@ -529,18 +619,24 @@ class CachingRouter:
         return result
 
 
-def build_geocoder_and_router() -> tuple[Geocoder, RoutingProvider]:
+def build_geocoder_and_router(cached: bool = True) -> tuple[Geocoder, RoutingProvider]:
     """ORS directions when a key is configured, else keyless OSRM.
 
-    Geocoding is always Nominatim: OpenRouteService discontinued its geocoding
-    endpoint (``/geocode/search`` now returns HTTP 410 Gone), so an ORS key buys
-    truck-aware routing only, not place lookups.
+    Geocoding is Open-Meteo first (keyless, no politeness sleep), with Nominatim
+    as the fallback for anything Open-Meteo's name search misses. ORS discontinued
+    its own geocoding endpoint (``/geocode/search`` now returns HTTP 410 Gone), so
+    an ORS key buys truck-aware routing only, not place lookups.
+
+    cached=False returns the bare providers (no per-request cache) and is used
+    only by the cold-start measurement path; production always caches.
     """
     key = settings.ORS_API_KEY
-    geocoder: Geocoder = NominatimGeocoder()
+    geocoder: Geocoder = FallbackGeocoder(OpenMeteoGeocoder(), NominatimGeocoder())
     router: RoutingProvider
     if key:
         router = CompositeRouter(ORSRoutingProvider(key), OSRMRoutingProvider())
     else:
         router = OSRMRoutingProvider()
+    if not cached:
+        return geocoder, router
     return CachingGeocoder(geocoder), CachingRouter(router)

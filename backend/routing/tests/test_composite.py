@@ -94,6 +94,19 @@ class CompositeRouterTests(unittest.TestCase):
         self.assertFalse(routes[1].truck_aware)  # OSRM via fills
         self.assertFalse(routes[2].truck_aware)
 
+    def test_concurrent_via_fill_order_is_deterministic(self) -> None:
+        # Via-points are now routed concurrently; the filled routes must still
+        # come back in a fixed waypoint order, so repeated runs are identical.
+        def run() -> list[float]:
+            primary = FakeProvider([_route((-96.0, 40.8), truck=True, dist=1_600_000)])
+            router = CompositeRouter(primary, FakeProvider([]))
+            return [r.distance_m for r in router.alternatives(ORIGIN, DEST, 42000.0)]
+
+        first = run()
+        self.assertEqual(len(first), 3)
+        for _ in range(5):
+            self.assertEqual(run(), first)  # stable across repeated concurrent runs
+
     def test_unroutable_waypoints_are_skipped_not_fatal(self) -> None:
         # No engine can route any via-point: return what we have, no exception.
         primary = FakeProvider(
